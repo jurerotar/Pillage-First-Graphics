@@ -1,9 +1,10 @@
-import { writeFile } from 'node:fs/promises';
-import { glob } from 'node:fs/promises';
+import { glob, writeFile } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
-import sharp from 'sharp';
-
-type Point = readonly [number, number];
+import sharp, { type OutputInfo } from 'sharp';
+import {
+  type Point,
+  packResourceOutline,
+} from '../src/resource-outline-path.ts';
 
 type Edge = {
   end: Point;
@@ -11,10 +12,8 @@ type Edge = {
   start: Point;
 };
 
-const buildingImagePatterns = [
-  'src/graphic-packs/default/buildings/resources/*.{avif,png,webp}',
-  'src/graphic-packs/default/buildings/village/*.{avif,png,webp}',
-];
+const resourceImagePattern =
+  'src/graphic-packs/default/buildings/resources/*.{avif,png,webp}';
 
 const pointKey = ([x, y]: Point) => `${x},${y}`;
 
@@ -121,125 +120,20 @@ const simplifyClosedPath = (
   return removeCollinearPoints(simplified);
 };
 
-const applyHorizontalMorphology = (
-  mask: Uint8Array,
-  width: number,
-  height: number,
-  radius: number,
-  mode: 'dilate' | 'erode',
-) => {
-  const output = new Uint8Array(width * height);
-
-  for (let y = 0; y < height; y += 1) {
-    const rowOffset = y * width;
-    const prefixSums = new Uint32Array(width + 1);
-
-    for (let x = 0; x < width; x += 1) {
-      prefixSums[x + 1] = prefixSums[x]! + mask[rowOffset + x]!;
-    }
-
-    for (let x = 0; x < width; x += 1) {
-      const start = Math.max(0, x - radius);
-      const end = Math.min(width - 1, x + radius);
-      const windowSize = end - start + 1;
-      const sum = prefixSums[end + 1]! - prefixSums[start]!;
-      output[rowOffset + x] =
-        mode === 'dilate' ? Number(sum > 0) : Number(sum === windowSize);
-    }
-  }
-
-  return output;
-};
-
-const applyVerticalMorphology = (
-  mask: Uint8Array,
-  width: number,
-  height: number,
-  radius: number,
-  mode: 'dilate' | 'erode',
-) => {
-  const output = new Uint8Array(width * height);
-
-  for (let x = 0; x < width; x += 1) {
-    const prefixSums = new Uint32Array(height + 1);
-
-    for (let y = 0; y < height; y += 1) {
-      prefixSums[y + 1] = prefixSums[y]! + mask[y * width + x]!;
-    }
-
-    for (let y = 0; y < height; y += 1) {
-      const start = Math.max(0, y - radius);
-      const end = Math.min(height - 1, y + radius);
-      const windowSize = end - start + 1;
-      const sum = prefixSums[end + 1]! - prefixSums[start]!;
-      output[y * width + x] =
-        mode === 'dilate' ? Number(sum > 0) : Number(sum === windowSize);
-    }
-  }
-
-  return output;
-};
-
-const closeMaskGaps = (
-  mask: Uint8Array,
-  width: number,
-  height: number,
-  radius: number,
-) => {
-  const horizontallyDilated = applyHorizontalMorphology(
-    mask,
-    width,
-    height,
-    radius,
-    'dilate',
-  );
-  const dilated = applyVerticalMorphology(
-    horizontallyDilated,
-    width,
-    height,
-    radius,
-    'dilate',
-  );
-  const horizontallyEroded = applyHorizontalMorphology(
-    dilated,
-    width,
-    height,
-    radius,
-    'erode',
-  );
-
-  return applyVerticalMorphology(
-    horizontallyEroded,
-    width,
-    height,
-    radius,
-    'erode',
-  );
-};
-
-const traceAlphaOutlinePath = (
+const traceResourceContours = (
   data: Buffer,
-  width: number,
-  height: number,
-  alphaThreshold = 16,
-  simplificationTolerance = 5,
-  gapClosingRadius = 8,
+  info: Pick<OutputInfo, 'width' | 'height' | 'channels'>,
 ) => {
-  // The PNG alpha channel is the source of truth for the clickable silhouette.
+  const { width, height, channels } = info;
+  const alphaThreshold = 16;
   const mask = new Uint8Array(width * height);
 
   for (let i = 0; i < width * height; i += 1) {
-    mask[i] = data[i * 4 + 3]! >= alphaThreshold ? 1 : 0;
+    mask[i] = data[(i + 1) * channels - 1]! >= alphaThreshold ? 1 : 0;
   }
 
-  const closedMask = closeMaskGaps(mask, width, height, gapClosingRadius);
-
-  const isOpaque = (x: number, y: number) =>
-    x >= 0 &&
-    x < width &&
-    y >= 0 &&
-    y < height &&
-    closedMask[y * width + x] === 1;
+  const isFilled = (x: number, y: number) =>
+    x >= 0 && x < width && y >= 0 && y < height && mask[y * width + x] === 1;
 
   const edges: Edge[] = [];
   const edgesByStart = new Map<string, Edge[]>();
@@ -262,23 +156,23 @@ const traceAlphaOutlinePath = (
     }
   };
 
-  // Trace boundary edges around opaque pixels, then join those edges into closed contours.
+  // Trace boundary edges around the filled pixels, then join them into closed contours.
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
-      if (!isOpaque(x, y)) {
+      if (!isFilled(x, y)) {
         continue;
       }
 
-      if (!isOpaque(x, y - 1)) {
+      if (!isFilled(x, y - 1)) {
         addEdge([x, y], [x + 1, y]);
       }
-      if (!isOpaque(x + 1, y)) {
+      if (!isFilled(x + 1, y)) {
         addEdge([x + 1, y], [x + 1, y + 1]);
       }
-      if (!isOpaque(x, y + 1)) {
+      if (!isFilled(x, y + 1)) {
         addEdge([x + 1, y + 1], [x, y + 1]);
       }
-      if (!isOpaque(x - 1, y)) {
+      if (!isFilled(x - 1, y)) {
         addEdge([x, y + 1], [x, y]);
       }
     }
@@ -319,47 +213,22 @@ const traceAlphaOutlinePath = (
     }
   }
 
+  const tolerance = 0.8;
+  const minimumArea = 4;
+
   return loops
-    .map((loop) => simplifyClosedPath(loop, simplificationTolerance))
-    .map((loop) => ({
-      area: polygonArea(loop),
-      loop,
-    }))
-    .filter(({ area, loop }) => loop.length >= 3 && area >= 16)
+    .map((loop) => simplifyClosedPath(loop, tolerance))
+    .map((loop) => ({ area: Math.abs(polygonArea(loop)), loop }))
+    .filter(({ area, loop }) => loop.length >= 3 && area >= minimumArea)
     .sort((a, b) => b.area - a.area)
-    .map(({ loop }) => {
-      const [start, ...points] = loop;
-      let d = `M${start![0]} ${start![1]}`;
-      let [currentX, currentY] = start!;
-
-      for (const [x, y] of points) {
-        const dx = x - currentX;
-        const dy = y - currentY;
-
-        if (dx === 0) {
-          d += `v${dy}`;
-        } else if (dy === 0) {
-          d += `h${dx}`;
-        } else {
-          d += `l${dx} ${dy}`;
-        }
-
-        currentX = x;
-        currentY = y;
-      }
-
-      return `${d}z`;
-    })
-    .join('');
+    .map(({ loop }) => loop);
 };
 
 export const buildingOutlineExport =
   "export {\n  pillageFirstDefaultBuildingOutlines,\n  type PillageFirstBuildingOutline,\n} from './generated-building-outlines';";
 
 export const generateBuildingOutlines = async () => {
-  const imageFiles = (
-    await Array.fromAsync(glob(buildingImagePatterns))
-  ).sort();
+  const imageFiles = (await Array.fromAsync(glob(resourceImagePattern))).sort();
   const outlinePath = resolve('src/generated-building-outlines.ts');
   const outlineEntries: string[] = [];
 
@@ -369,16 +238,18 @@ export const generateBuildingOutlines = async () => {
       .raw()
       .toBuffer({ resolveWithObject: true });
     const source = relative('src', imageFile).replaceAll('\\', '/');
-    const path = traceAlphaOutlinePath(data, info.width, info.height);
+    const packed = packResourceOutline(traceResourceContours(data, info));
 
     outlineEntries.push(
-      `  ${JSON.stringify(source)}: { width: ${info.width}, height: ${info.height}, path: ${JSON.stringify(path)} },`,
+      `  ${JSON.stringify(source)}: { width: ${info.width}, height: ${info.height}, path: unpackResourceOutline(${JSON.stringify(packed)}) },`,
     );
   }
 
   await writeFile(
     outlinePath,
-    `export type PillageFirstBuildingOutline = {
+    `import { unpackResourceOutline } from './resource-outline-path';
+
+export type PillageFirstBuildingOutline = {
   readonly height: number;
   readonly path: string;
   readonly width: number;
